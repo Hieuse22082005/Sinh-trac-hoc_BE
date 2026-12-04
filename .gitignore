@@ -33,3 +33,17 @@ build/
 # OS files
 Thumbs.db
 .DS_Store
+
+# Bỏ qua dữ liệu huấn luyện và ảnh cá nhân
+backend/core_ai/dataset/
+**/dataset/
+*.jpg
+*.jpeg
+*.png
+*.mp4
+
+# Bỏ qua môi trường ảo và file rác Python
+__pycache__/
+*.pyc
+venv/
+.env
