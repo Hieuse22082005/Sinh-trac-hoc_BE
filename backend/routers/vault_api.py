@@ -346,11 +346,10 @@ async def register_biometrics(req: BiometricRegisterRequest):
 @router.post("/biometrics/identify")
 async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
     """
-    Mở két bằng nhận diện khuôn mặt 1:N:
+    Mở két bằng nhận diện khuôn mặt 1:N trên mọi thiết bị:
     - Kiểm tra mã Nonce chống phát lại.
-    - Kiểm tra Active Flash Liveness 3D (phản xạ màu ngẫu nhiên từ màn hình).
-    - Chạy 3 bộ lọc Anti-Spoofing (2D FFT, LBP, rPPG).
-    - So khớp Cosine 1:N, khóa tạm sau 5 lần thử sai & yêu cầu OTP nếu thiết bị lạ.
+    - Kiểm tra Active Flash Liveness 3D & 3 bộ lọc Anti-Spoofing (2D FFT, LBP, rPPG).
+    - So khớp Cosine 1:N -> Khớp mặt là cập nhật thiết bị hiện tại và mở két trực tiếp (không cần OTP).
     """
     try:
         nonce_res = supabase.table("auth_nonces").select("*").eq("nonce", req.nonce).execute()
@@ -366,7 +365,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
         if not frames:
             raise HTTPException(status_code=400, detail="Không nhận được dữ liệu hình ảnh từ camera!")
 
-        # 1. Kiểm tra Active Flash Liveness 3D (chống video render sẵn / màn hình phẳng / filter màu)
+        # 1. Kiểm tra Active Flash Liveness 3D
         if req.pre_flash_frame and req.post_flash_frame and req.flash_color:
             flash_ok = verify_active_flash(req.pre_flash_frame, req.post_flash_frame, req.flash_color)
             if not flash_ok:
@@ -442,7 +441,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
                     "telemetry": telemetry
                 }
 
-        # 5. Nếu khuôn mặt không đạt ngưỡng -> ghi nhận số lần thử sai (khóa 15 phút sau 5 lần nếu gần giống chủ nhân)
+        # 5. Nếu khuôn mặt không đạt ngưỡng -> ghi nhận số lần thử sai
         if best_dist > req.cos_thresh:
             if best_dist <= 0.68 or req.wallet_address:
                 new_fails = int(best_user.get("failed_attempts") or 0) + 1
@@ -475,58 +474,25 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
                     "telemetry": telemetry
                 }
 
-        # Khớp khuôn mặt -> đặt lại bộ đếm lỗi về 0
-        supabase.table("passkeys").update({
-            "failed_attempts": 0,
-            "locked_until": None
-        }).eq("wallet_address", best_user["wallet_address"]).execute()
-
-        # 6. Kiểm tra Thiết bị lạ: bắt buộc xác thực thêm OTP Email nếu chưa nằm trong trusted_devices
+        # 6. Khớp khuôn mặt -> cập nhật thiết bị mới & giải mã mở két ngay (không cần OTP)
         trusted_devices = best_user.get("trusted_devices") or []
         if isinstance(trusted_devices, str):
             trusted_devices = json.loads(trusted_devices)
 
-        active_dev = best_user.get("active_device_id")
-        if active_dev and active_dev not in trusted_devices:
-            trusted_devices.append(active_dev)
+        update_payload = {
+            "failed_attempts": 0,
+            "locked_until": None,
+        }
+        if req.device_id:
+            if req.device_id not in trusted_devices:
+                trusted_devices.append(req.device_id)
+            update_payload["active_device_id"] = req.device_id
+            update_payload["trusted_devices"] = trusted_devices
 
-        is_trusted_device = bool(req.device_id and req.device_id in trusted_devices)
+        supabase.table("passkeys").update(update_payload).eq(
+            "wallet_address", best_user["wallet_address"]
+        ).execute()
 
-        if not is_trusted_device:
-            user_email = best_user.get("recovery_email")
-            if not user_email:
-                raise HTTPException(status_code=403, detail="Thiết bị lạ nhưng két chưa cấu hình Email OTP.")
-
-            otp_code = f"{secrets.randbelow(1000000):06d}"
-            expires_at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-
-            supabase.table("passkeys").update({
-                "otp_code": otp_code,
-                "otp_expires_at": expires_at
-            }).eq("wallet_address", best_user["wallet_address"]).execute()
-
-            # Đánh dấu OTP này đã vượt qua bước quét khuôn mặt trên thiết bị mới
-            supabase.table("auth_nonces").insert({
-                "nonce": f"dev_trust:{best_user['wallet_address']}:{otp_code}",
-                "expires_at": expires_at
-            }).execute()
-
-            send_email_notification(
-                user_email,
-                "🔐 Mã OTP xác nhận mở Két sắt trên thiết bị mới",
-                f"<p>Khuôn mặt của bạn vừa được xác thực trên một thiết bị/trình duyệt mới (<b>{req.device_info}</b>).</p>"
-                f"<p>Mã OTP xác nhận mở két là: <b>{otp_code}</b> (hiệu lực 5 phút). Nếu không phải bạn, hãy bỏ qua email này.</p>"
-            )
-
-            return {
-                "status": "otp_required",
-                "wallet_address": best_user["wallet_address"],
-                "recovery_email": user_email,
-                "message": "Phát hiện thiết bị mới! Nhập mã OTP 6 số gửi về Email để hoàn tất mở két.",
-                "telemetry": telemetry
-            }
-
-        # Thiết bị quen -> giải mã trả Master Key ngay
         raw_master_key = SERVER_CIPHER.decrypt(best_user["encrypted_key_face"].encode()).decode()
 
         return {
@@ -707,11 +673,20 @@ async def verify_otp(data: OTPVerify):
 
 @router.get("/upload/presigned-url")
 async def create_presigned_upload_url(wallet_address: str):
-    """Cấp Presigned Upload URL để Frontend đẩy thẳng Encrypted Blob lên Supabase Storage qua TLS 1.3."""
+    """Cấp Presigned Upload URL đầy đủ để Frontend đẩy thẳng Encrypted Blob lên Supabase Storage."""
     try:
         filename = f"{wallet_address}/{uuid.uuid4()}.enc"
         signed_res = supabase.storage.from_("vault_images").create_signed_upload_url(filename)
-        upload_url = signed_res.get("signed_url") or signed_res.get("signedURL")
+        upload_url = signed_res.get("signed_url") or signed_res.get("signedURL") or ""
+
+        # Nếu supabase-py trả về đường dẫn tương đối -> ghép thêm SUPABASE_URL/storage/v1
+        if upload_url and not upload_url.startswith("http"):
+            base_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+            if not upload_url.startswith("/storage/v1"):
+                upload_url = f"{base_url}/storage/v1{upload_url}"
+            else:
+                upload_url = f"{base_url}{upload_url}"
+
         return {
             "filename": filename,
             "signed_url": upload_url,
