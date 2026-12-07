@@ -180,6 +180,13 @@ class OTPVerify(BaseModel):
     email: Optional[str] = None
 
 
+class ChangePinRequest(BaseModel):
+    wallet_address: str
+    pin_change_token: str
+    otp_code: str
+    new_encrypted_key_recovery: str
+
+
 class UploadMetadataRequest(BaseModel):
     filename: str
     wallet_address: str
@@ -208,7 +215,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
     """
     Đăng ký khuôn mặt có kiểm tra chống giả mạo (FFT, LBP, rPPG),
     kiểm tra trùng email & chống trùng lặp khuôn mặt 1:N:
-    - encrypted_key_face: mã hóa bằng SERVER_CIPHER để mở nhanh khi Face ID khớp.
+    - encrypted_key_face: mã hóa bằng SERVER_CIPHER để mở nhanh khi khuôn mặt khớp.
     - encrypted_key_recovery: lưu bản mã hóa Zero-Knowledge bằng Mã PIN riêng từ client.
     """
     try:
@@ -297,7 +304,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
                         detail="Khuôn mặt này đã gắn với một két khác !"
                     )
 
-        # 3. Lưu khóa mở bằng Face ID & khóa khôi phục Zero-Knowledge (mã hóa bằng Mã PIN riêng ở client)
+        # 3. Lưu khóa mở bằng khuôn mặt & khóa khôi phục Zero-Knowledge (mã hóa bằng Mã PIN riêng ở client)
         encrypted_key_face = SERVER_CIPHER.encrypt(req.raw_master_key.encode()).decode()
         encrypted_key_recovery = (
             req.encrypted_key_recovery.strip()
@@ -350,6 +357,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
     - Kiểm tra mã Nonce chống phát lại.
     - Kiểm tra Active Flash Liveness 3D & 3 bộ lọc Anti-Spoofing (2D FFT, LBP, rPPG).
     - So khớp Cosine 1:N -> Khớp mặt là cập nhật thiết bị hiện tại và mở két trực tiếp (không cần OTP).
+    - Nếu có truyền wallet_address (quét mặt xác thực từ trong két để đổi PIN) -> cấp thêm pin_change_token.
     """
     try:
         nonce_res = supabase.table("auth_nonces").select("*").eq("nonce", req.nonce).execute()
@@ -495,10 +503,21 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
 
         raw_master_key = SERVER_CIPHER.decrypt(best_user["encrypted_key_face"].encode()).decode()
 
+        # Cấp token phiên 5 phút nếu quét mặt để xác thực đổi Mã PIN
+        pin_change_token = None
+        if req.wallet_address:
+            pin_change_token = secrets.token_hex(16)
+            token_exp = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+            supabase.table("auth_nonces").insert({
+                "nonce": f"pin_change:{best_user['wallet_address']}:{pin_change_token}",
+                "expires_at": token_exp
+            }).execute()
+
         return {
             "status": "success",
             "wallet_address": best_user["wallet_address"],
             "master_key": raw_master_key,
+            "pin_change_token": pin_change_token,
             "telemetry": telemetry
         }
     except HTTPException as he:
@@ -509,7 +528,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
 
 
 # ==========================================
-# 4. LUỒNG DỰ PHÒNG: MỞ KÉT BẰNG EMAIL OTP + MÃ PIN RIÊNG
+# 4. LUỒNG DỰ PHÒNG & ĐỔI MÃ PIN: EMAIL OTP + MÃ PIN RIÊNG
 # ==========================================
 
 @router.post("/auth/request-otp-by-email")
@@ -573,7 +592,11 @@ async def request_otp(data: OTPRequest):
         "🔒 Mã xác thực OTP Két sắt Hush",
         f"<p>Mã xác thực OTP của bạn là: <b>{otp_code}</b>. Có hiệu lực trong 5 phút.</p>"
     )
-    return {"message": "Mã OTP đã sẵn sàng."}
+    return {
+        "status": "ok",
+        "message": "Mã OTP đã sẵn sàng.",
+        "recovery_email": user_email
+    }
 
 
 @router.post("/verify-otp")
@@ -665,6 +688,77 @@ async def verify_otp(data: OTPVerify):
         "encrypted_key_recovery": recovery_blob,
         "requires_pin": True,
     }
+
+
+@router.post("/auth/change-pin")
+async def change_recovery_pin(req: ChangePinRequest):
+    """
+    Đổi Mã PIN khôi phục yêu cầu xác thực kép phía Server (2FA):
+    1. pin_change_token hợp lệ (chứng minh vừa quét mặt 1:1 khớp chủ két).
+    2. otp_code khớp và còn hạn 5 phút (chứng minh quyền sở hữu Email bảo mật).
+    """
+    try:
+        clean_wallet = req.wallet_address.strip()
+        clean_token = req.pin_change_token.strip()
+        clean_otp = req.otp_code.strip()
+        new_blob = req.new_encrypted_key_recovery.strip()
+
+        if not clean_wallet or not clean_token or not clean_otp or not new_blob:
+            raise HTTPException(status_code=400, detail="Thiếu thông tin xác thực đổi Mã PIN!")
+
+        # 1. Xác minh & tiêu hủy token phiên quét khuôn mặt trong auth_nonces
+        nonce_key = f"pin_change:{clean_wallet}:{clean_token}"
+        token_res = supabase.table("auth_nonces").select("*").eq("nonce", nonce_key).execute()
+        if not token_res.data:
+            raise HTTPException(
+                status_code=401,
+                detail="Phiên xác thực khuôn mặt không hợp lệ hoặc đã dùng. Vui lòng quét mặt lại!"
+            )
+        supabase.table("auth_nonces").delete().eq("nonce", nonce_key).execute()
+
+        token_exp = datetime.fromisoformat(token_res.data[0]["expires_at"].replace("Z", "+00:00"))
+        if token_exp < datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=401,
+                detail="Phiên xác thực khuôn mặt đã hết hạn (5 phút). Vui lòng quét lại!"
+            )
+
+        # 2. Xác minh mã OTP gửi qua Email bảo mật
+        vault_res = supabase.table("passkeys").select(
+            "otp_code, otp_expires_at"
+        ).eq("wallet_address", clean_wallet).execute()
+
+        if not vault_res.data:
+            raise HTTPException(status_code=404, detail="Không tìm thấy Két sắt!")
+
+        vault = vault_res.data[0]
+        if not vault.get("otp_code") or vault["otp_code"] != clean_otp or not vault.get("otp_expires_at"):
+            raise HTTPException(status_code=400, detail="Mã OTP không chính xác!")
+
+        otp_exp = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
+        if otp_exp < datetime.now(timezone.utc):
+            supabase.table("passkeys").update({
+                "otp_code": None,
+                "otp_expires_at": None
+            }).eq("wallet_address", clean_wallet).execute()
+            raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn!")
+
+        # 3. Ghi đè bản bọc khóa khôi phục mới (đã mã hóa bằng PIN mới tại client) & xóa OTP
+        supabase.table("passkeys").update({
+            "encrypted_key_recovery": new_blob,
+            "otp_code": None,
+            "otp_expires_at": None
+        }).eq("wallet_address", clean_wallet).execute()
+
+        return {
+            "status": "success",
+            "message": "Đã cập nhật Mã PIN khôi phục mới thành công!"
+        }
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # ==========================================
