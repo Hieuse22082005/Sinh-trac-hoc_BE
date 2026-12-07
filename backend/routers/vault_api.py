@@ -187,6 +187,15 @@ class ChangePinRequest(BaseModel):
     new_encrypted_key_recovery: str
 
 
+class ChangeRecoveryEmailRequest(BaseModel):
+    wallet_address: str
+    old_email: Optional[str] = None
+    otp_code: Optional[str] = None
+    new_email: str
+    new_encrypted_key_recovery: str
+    device_id: Optional[str] = None
+
+
 class UploadMetadataRequest(BaseModel):
     filename: str
     wallet_address: str
@@ -528,7 +537,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
 
 
 # ==========================================
-# 4. LUỒNG DỰ PHÒNG & ĐỔI MÃ PIN: EMAIL OTP + MÃ PIN RIÊNG
+# 4. LUỒNG DỰ PHÒNG, ĐỔI EMAIL & ĐỔI MÃ PIN: EMAIL OTP + MÃ PIN RIÊNG
 # ==========================================
 
 @router.post("/auth/request-otp-by-email")
@@ -610,7 +619,7 @@ async def verify_otp(data: OTPVerify):
         raise HTTPException(status_code=404, detail="Không tìm thấy Két sắt")
 
     vault = response.data[0]
-    if not vault.get("otp_code") or vault["otp_code"] != clean_code:
+    if not vault.get("otp_code") or vault["otp_code"] != clean_code or not vault.get("otp_expires_at"):
         raise HTTPException(status_code=400, detail="Mã OTP không chính xác")
 
     expires_at = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
@@ -754,6 +763,90 @@ async def change_recovery_pin(req: ChangePinRequest):
             "status": "success",
             "message": "Đã cập nhật Mã PIN khôi phục mới thành công!"
         }
+    except HTTPException as he:
+        raise he
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/change-recovery-email")
+async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
+    """
+    Cập nhật Email khôi phục (vượt RLS an toàn phía Server bằng service_role):
+    - Nếu két đã có Email cũ -> bắt buộc xác thực mã OTP gửi về Email cũ trước khi ghi đè.
+    - Kiểm tra Email mới không trùng với két sắt khác.
+    - Ghi đè recovery_email, đồng bộ encrypted_key_recovery (mã hóa bằng Email mới + PIN) và tiêu hủy OTP.
+    """
+    try:
+        clean_wallet = payload.wallet_address.strip()
+        clean_new_email = payload.new_email.strip().lower()
+
+        if not clean_wallet:
+            raise HTTPException(status_code=400, detail="Thiếu địa chỉ ví của két sắt.")
+        if "@" not in clean_new_email:
+            raise HTTPException(status_code=400, detail="Địa chỉ Email mới không hợp lệ.")
+
+        # 1. Lấy thông tin email, OTP & thiết bị hiện tại của két trên bảng passkeys
+        existing_res = (
+            supabase.table("passkeys")
+            .select("recovery_email, otp_code, otp_expires_at, trusted_devices")
+            .eq("wallet_address", clean_wallet)
+            .execute()
+        )
+        vault = existing_res.data[0] if existing_res.data else None
+        current_email = (vault or {}).get("recovery_email")
+
+        # 2. Nếu két đã có Email cũ -> bắt buộc xác thực mã OTP gửi về Email cũ
+        if current_email:
+            clean_otp = (payload.otp_code or "").strip()
+            if not clean_otp:
+                raise HTTPException(status_code=400, detail="Thiếu mã OTP xác thực email cũ.")
+
+            if not vault.get("otp_code") or vault["otp_code"] != clean_otp or not vault.get("otp_expires_at"):
+                raise HTTPException(status_code=400, detail="Mã OTP xác thực email cũ không chính xác!")
+
+            otp_exp = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
+            if otp_exp < datetime.now(timezone.utc):
+                supabase.table("passkeys").update({
+                    "otp_code": None,
+                    "otp_expires_at": None
+                }).eq("wallet_address", clean_wallet).execute()
+                raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn. Vui lòng gửi lại mã mới!")
+
+        # 3. Kiểm tra Email mới có bị trùng với két sắt khác không (không phân biệt hoa/thường)
+        dup_res = (
+            supabase.table("passkeys")
+            .select("wallet_address")
+            .ilike("recovery_email", clean_new_email)
+            .neq("wallet_address", clean_wallet)
+            .execute()
+        )
+        if dup_res.data:
+            raise HTTPException(status_code=409, detail="Email này đã được liên kết với một két sắt khác.")
+
+        # 4. Cập nhật Email mới, đồng bộ khóa khôi phục & tiêu hủy OTP đã dùng
+        update_data = {
+            "recovery_email": clean_new_email,
+            "encrypted_key_recovery": payload.new_encrypted_key_recovery.strip(),
+            "otp_code": None,
+            "otp_expires_at": None,
+        }
+        if payload.device_id:
+            trusted_devices = (vault or {}).get("trusted_devices") or []
+            if isinstance(trusted_devices, str):
+                trusted_devices = json.loads(trusted_devices)
+            if payload.device_id not in trusted_devices:
+                trusted_devices.append(payload.device_id)
+            update_data["active_device_id"] = payload.device_id
+            update_data["trusted_devices"] = trusted_devices
+
+        if vault:
+            supabase.table("passkeys").update(update_data).eq("wallet_address", clean_wallet).execute()
+        else:
+            supabase.table("passkeys").insert({"wallet_address": clean_wallet, **update_data}).execute()
+
+        return {"status": "success", "recovery_email": clean_new_email}
     except HTTPException as he:
         raise he
     except Exception as e:
