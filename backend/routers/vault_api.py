@@ -2,20 +2,24 @@ import os
 import uuid
 import base64
 import hashlib
-import traceback
+import hmac
+import logging
 import secrets
 import json
+import re
 import urllib.request
+import smtplib
+from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List
+from typing import Annotated, Optional, List
 
 import numpy as np
 import cv2
 import torch
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
-from fastapi import APIRouter, HTTPException, Response, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Response, Query, Header, Request
+from pydantic import BaseModel, Field
 
 from core.database import supabase
 from core_ai.network import CoreMobileFaceNet
@@ -28,6 +32,9 @@ from core_ai.anti_spoofing import (
 
 load_dotenv()
 router = APIRouter()
+logger = logging.getLogger("hush.security")
+MAX_FRAME_B64_CHARS = 1_500_000
+Base64Frame = Annotated[str, Field(max_length=MAX_FRAME_B64_CHARS)]
 
 # ==========================================
 # 1. KHỞI TẠO MÔ HÌNH CORE AI TỪ SUPABASE STORAGE & KHÓA KMS
@@ -53,19 +60,69 @@ if os.path.exists(WEIGHTS_PATH):
 BIOMETRIC_MODEL.eval()
 
 # Tạo khóa Fernet 32-byte chuẩn từ biến SERVER_KEK trong .env
-_raw_kek = os.getenv("SERVER_KEK", "default_secret_key_change_in_env").encode()
+_raw_kek = os.getenv("SERVER_KEK", "").encode()
+if len(_raw_kek) < 32:
+    raise RuntimeError("SERVER_KEK phải có ít nhất 32 byte ngẫu nhiên trong backend/.env")
+SESSION_SIGNING_KEY = os.getenv("API_SESSION_SECRET", "").encode()
+if len(SESSION_SIGNING_KEY) < 32:
+    raise RuntimeError("API_SESSION_SECRET phải có ít nhất 32 byte ngẫu nhiên trong backend/.env")
 _fernet_key = base64.urlsafe_b64encode(hashlib.sha256(_raw_kek).digest())
 SERVER_CIPHER = Fernet(_fernet_key)
 
-GAS_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwI5bPavKcD3WFjqD7POVyZHdhB96a1npR9Yzd8bOHWdt05SgAxh6L7WsMTfzGmMTWb/exec"
+GAS_WEBHOOK_URL = os.getenv("GAS_WEBHOOK_URL", "")
+
+
+def issue_vault_session(wallet: str) -> str:
+    expires = int(datetime.now(timezone.utc).timestamp()) + 3600
+    nonce = secrets.token_urlsafe(16)
+    payload = f"{wallet}.{expires}.{nonce}"
+    signature = hmac.new(SESSION_SIGNING_KEY, payload.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{payload}.{signature}".encode()).decode().rstrip("=")
+
+
+def require_vault_session(wallet: str, authorization: str | None) -> None:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Cần xác thực lại két.")
+    try:
+        encoded = authorization[7:]
+        token = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+        token_wallet, expires, nonce, signature = token.split(".")
+        payload = f"{token_wallet}.{expires}.{nonce}"
+        expected = hmac.new(SESSION_SIGNING_KEY, payload.encode(), hashlib.sha256).hexdigest()
+        valid = hmac.compare_digest(signature, expected) and int(expires) > int(datetime.now(timezone.utc).timestamp())
+    except (ValueError, UnicodeError):
+        valid = False
+        token_wallet = ""
+    if not valid or not hmac.compare_digest(token_wallet, wallet):
+        raise HTTPException(status_code=401, detail="Phiên không hợp lệ hoặc không thuộc két này.")
+
+
+def otp_digest(wallet: str, code: str) -> str:
+    message = f"hush-otp-v1:{wallet}:{code.strip()}".encode()
+    return hmac.new(SESSION_SIGNING_KEY, message, hashlib.sha256).hexdigest()
+
+
+def enforce_ip_rate_limit(request: Request, scope: str, maximum: int, window_seconds: int) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    bucket = hmac.new(SESSION_SIGNING_KEY, f"rate:{scope}:{client_ip}".encode(), hashlib.sha256).hexdigest()
+    allowed = supabase.rpc("consume_api_rate_limit", {
+        "p_bucket": bucket, "p_limit": maximum, "p_window_seconds": window_seconds,
+    }).execute().data
+    if allowed is not True:
+        raise HTTPException(status_code=429, detail="Đã vượt giới hạn yêu cầu. Vui lòng thử lại sau.")
 
 
 def decode_base64_image(b64_str: str) -> np.ndarray:
     if "," in b64_str:
         b64_str = b64_str.split(",")[1]
-    img_bytes = base64.b64decode(b64_str)
+    if len(b64_str) > 6_000_000:
+        raise ValueError("Khung hình vượt giới hạn kích thước.")
+    img_bytes = base64.b64decode(b64_str, validate=True)
     np_arr = np.frombuffer(img_bytes, np.uint8)
-    return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    if image is not None and (image.shape[0] > 1920 or image.shape[1] > 1920):
+        raise ValueError("Độ phân giải khung hình vượt giới hạn.")
+    return image
 
 
 def verify_active_flash(pre_b64: str, post_b64: str, flash_color: str) -> bool:
@@ -84,14 +141,18 @@ def verify_active_flash(pre_b64: str, post_b64: str, flash_color: str) -> bool:
 
     # OpenCV sử dụng thứ tự kênh BGR
     color = flash_color.strip().lower()
-    if color == "#0055ff":      # Chớp Xanh dương -> kênh B trội hơn R và G
-        target_map = diff[:, :, 0] - (diff[:, :, 1] + diff[:, :, 2]) / 2.0
-    elif color == "#ff1e56":    # Chớp Đỏ hồng -> kênh R trội hơn B và G
-        target_map = diff[:, :, 2] - (diff[:, :, 0] + diff[:, :, 1]) / 2.0
-    elif color == "#00e676":    # Chớp Xanh lá -> kênh G trội hơn R và B
-        target_map = diff[:, :, 1] - (diff[:, :, 0] + diff[:, :, 2]) / 2.0
-    else:
+    if len(color) != 7 or not color.startswith("#"):
         return False
+    try:
+        rgb = tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+    except ValueError:
+        return False
+    dominant_rgb = int(np.argmax(rgb))
+    if rgb[dominant_rgb] < 200 or max(rgb[(dominant_rgb + 1) % 3], rgb[(dominant_rgb + 2) % 3]) > 64:
+        return False
+    dominant_bgr = 2 - dominant_rgb
+    other_channels = [channel for channel in range(3) if channel != dominant_bgr]
+    target_map = diff[:, :, dominant_bgr] - (diff[:, :, other_channels[0]] + diff[:, :, other_channels[1]]) / 2.0
 
     # Vùng trung tâm khuôn mặt (36% giữa khung hình)
     face_zone = target_map[int(h * 0.32):int(h * 0.68), int(w * 0.32):int(w * 0.68)]
@@ -116,19 +177,45 @@ def verify_active_flash(pre_b64: str, post_b64: str, flash_color: str) -> bool:
     )
 
 
-def send_email_notification(to_email: str, subject: str, html_body: str):
-    try:
-        payload = {"email": to_email, "subject": subject, "html": html_body}
-        req = urllib.request.Request(
-            GAS_WEBHOOK_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10):
+def send_email_notification(to_email: str, subject: str, html_body: str) -> bool:
+    if GAS_WEBHOOK_URL:
+        try:
+            payload = {"email": to_email, "subject": subject, "html": html_body}
+            req = urllib.request.Request(
+                GAS_WEBHOOK_URL,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=10):
+                return True
+        except (OSError, ValueError):
             pass
-    except Exception as e:
-        print(f"=== LỖI GỬI EMAIL: {e} ===")
+
+    sender_email = os.getenv("SENDER_EMAIL", "").strip()
+    sender_password = os.getenv("SENDER_PASSWORD", "").strip()
+    if not sender_email or not sender_password:
+        return False
+
+    try:
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = sender_email
+        message["To"] = to_email
+        message.set_content("Mã xác thực Hush được gửi dưới dạng HTML.")
+        message.add_alternative(html_body, subtype="html")
+
+        smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(sender_email, sender_password)
+            server.send_message(message)
+        return True
+    except (OSError, ValueError, smtplib.SMTPException):
+        return False
 
 
 # ==========================================
@@ -136,37 +223,37 @@ def send_email_notification(to_email: str, subject: str, html_body: str):
 # ==========================================
 class BiometricRegisterRequest(BaseModel):
     wallet_address: str
-    frames_base64: List[str]
+    frames_base64: List[Base64Frame] = Field(min_length=6, max_length=20)
     raw_master_key: str
     recovery_email: str
     device_id: Optional[str] = None
     encrypted_key_recovery: Optional[str] = None
-    cos_thresh: float = 0.42
+    cos_thresh: float = Field(default=0.42, ge=0.30, le=0.50)
     fft_thresh: float = 0.45
     lbp_thresh: float = 0.40
     rppg_thresh: float = 0.20
 
 
 class BiometricIdentifyRequest(BaseModel):
-    frames_base64: List[str]
+    frames_base64: List[Base64Frame] = Field(min_length=6, max_length=20)
     nonce: str
     device_id: Optional[str] = None
     device_info: str = "Unknown Browser"
     wallet_address: Optional[str] = None
-    pre_flash_frame: Optional[str] = None
-    post_flash_frame: Optional[str] = None
-    flash_color: Optional[str] = None
+    pre_flash_frame: Optional[str] = Field(default=None, max_length=2_000_000)
+    post_flash_frame: Optional[str] = Field(default=None, max_length=2_000_000)
+    flash_color: Optional[str] = Field(default=None, max_length=7)
     cos_thresh: float = 0.40
     fft_thresh: float = 0.55
     lbp_thresh: float = 0.50
     rppg_thresh: float = 0.45
-    gamma_target: float = 1.20
+    gamma_target: float = Field(default=1.20, ge=0.8, le=1.4)
     margin_thresh: float = 0.08
 
 
 class OTPRequest(BaseModel):
     wallet_address: str
-    email: Optional[str] = None
+    pin_change_token: str
 
 
 class EmailOTPRequest(BaseModel):
@@ -174,17 +261,22 @@ class EmailOTPRequest(BaseModel):
 
 
 class OTPVerify(BaseModel):
-    wallet_address: str
+    otp_challenge: str
     otp_code: str
     new_device_id: Optional[str] = None
-    email: Optional[str] = None
+
+
+class CompleteRecoveryRequest(BaseModel):
+    wallet_address: str
+    recovery_token: str
+    proof: str = Field(min_length=64, max_length=64)
 
 
 class ChangePinRequest(BaseModel):
     wallet_address: str
     pin_change_token: str
     otp_code: str
-    new_encrypted_key_recovery: str
+    new_encrypted_key_recovery: str = Field(min_length=1, max_length=4096)
 
 
 class ChangeRecoveryEmailRequest(BaseModel):
@@ -192,7 +284,7 @@ class ChangeRecoveryEmailRequest(BaseModel):
     old_email: Optional[str] = None
     otp_code: Optional[str] = None
     new_email: str
-    new_encrypted_key_recovery: str
+    new_encrypted_key_recovery: str = Field(min_length=1, max_length=4096)
     device_id: Optional[str] = None
 
 
@@ -211,16 +303,22 @@ class UploadMetadataRequest(BaseModel):
 # ==========================================
 
 @router.get("/biometrics/nonce")
-async def get_auth_nonce():
-    """Cấp mã Nonce ngẫu nhiên hiệu lực 30 giây chống tấn công phát lại gói tin."""
-    nonce = secrets.token_hex(16)
-    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+async def get_auth_nonce(request: Request):
+    """Tạo nonce một lần và gắn màu flash ngẫu nhiên do server chọn vào challenge."""
+    enforce_ip_rate_limit(request, "biometric-nonce", 60, 60)
+    supabase.table("auth_nonces").delete().lt("expires_at", datetime.now(timezone.utc).isoformat()).execute()
+    dominant = secrets.randbelow(3)
+    channels = [secrets.randbelow(65) for _ in range(3)]
+    channels[dominant] = 220 + secrets.randbelow(36)
+    flash_color = "#" + "".join(f"{channel:02x}" for channel in channels)
+    nonce = f"{secrets.token_urlsafe(24)}|{flash_color}"
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=90)).isoformat()
     supabase.table("auth_nonces").insert({"nonce": nonce, "expires_at": expires_at}).execute()
-    return {"nonce": nonce, "expires_in": 30}
+    return {"nonce": nonce, "flash_color": flash_color, "expires_in": 90}
 
 
 @router.post("/biometrics/register")
-async def register_biometrics(req: BiometricRegisterRequest):
+async def register_biometrics(req: BiometricRegisterRequest, request: Request):
     """
     Đăng ký khuôn mặt có kiểm tra chống giả mạo (FFT, LBP, rPPG),
     kiểm tra trùng email & chống trùng lặp khuôn mặt 1:N:
@@ -228,8 +326,21 @@ async def register_biometrics(req: BiometricRegisterRequest):
     - encrypted_key_recovery: lưu bản mã hóa Zero-Knowledge bằng Mã PIN riêng từ client.
     """
     try:
+        enforce_ip_rate_limit(request, "biometric-register", 10, 3600)
         clean_wallet = req.wallet_address.strip()
         clean_email = req.recovery_email.strip().lower()
+
+        if not hmac.compare_digest(hashlib.sha256(req.raw_master_key.encode()).hexdigest(), clean_wallet):
+            raise HTTPException(status_code=400, detail="Khóa chủ không khớp địa chỉ két.")
+        if not req.encrypted_key_recovery or not req.encrypted_key_recovery.strip():
+            raise HTTPException(status_code=400, detail="Thiếu bản bọc khóa khôi phục do trình duyệt tạo.")
+        if len(req.encrypted_key_recovery) > 4096:
+            raise HTTPException(status_code=400, detail="Bản bọc khóa vượt giới hạn cho phép.")
+        current = supabase.table("passkeys").select("wallet_address, encrypted_key_face").eq(
+            "wallet_address", clean_wallet
+        ).limit(1).execute()
+        if current.data and current.data[0].get("encrypted_key_face"):
+            raise HTTPException(status_code=409, detail="Két đã đăng ký. Không thể ghi đè hồ sơ hiện có.")
 
         if not clean_email or "@" not in clean_email:
             raise HTTPException(status_code=400, detail="Vui lòng cung cấp địa chỉ Email khôi phục hợp lệ!")
@@ -260,7 +371,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
         lbp_score = compute_lbp_texture_score(mid_frame)
         rppg_score = compute_rppg_pulse_score(frames)
 
-        if fft_score < req.fft_thresh or lbp_score < req.lbp_thresh or rppg_score < req.rppg_thresh:
+        if fft_score < 0.45 or lbp_score < 0.40 or rppg_score < 0.25:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -306,8 +417,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
                     continue
                 db_vec = raw_db_vec / db_norm
                 dist = float(1.0 - np.dot(v_template, db_vec))
-                print(f"[REGISTER 1:N CHECK] vs {user['wallet_address'][:10]}... -> dist={dist:.4f} (thresh={req.cos_thresh})")
-                if dist <= req.cos_thresh:
+                if dist <= min(req.cos_thresh, 0.42):
                     raise HTTPException(
                         status_code=409,
                         detail="Khuôn mặt này đã gắn với một két khác !"
@@ -315,11 +425,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
 
         # 3. Lưu khóa mở bằng khuôn mặt & khóa khôi phục Zero-Knowledge (mã hóa bằng Mã PIN riêng ở client)
         encrypted_key_face = SERVER_CIPHER.encrypt(req.raw_master_key.encode()).decode()
-        encrypted_key_recovery = (
-            req.encrypted_key_recovery.strip()
-            if req.encrypted_key_recovery and req.encrypted_key_recovery.strip()
-            else SERVER_CIPHER.encrypt(req.raw_master_key.encode()).decode()
-        )
+        encrypted_key_recovery = req.encrypted_key_recovery.strip()
 
         payload = {
             "face_embedding": v_template.tolist(),
@@ -333,9 +439,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
             payload["active_device_id"] = req.device_id
             payload["trusted_devices"] = [req.device_id]
 
-        res = supabase.table("passkeys").update(payload).eq("wallet_address", clean_wallet).execute()
-        if not res.data:
-            res = supabase.table("passkeys").insert({"wallet_address": clean_wallet, **payload}).execute()
+        res = supabase.table("passkeys").insert({"wallet_address": clean_wallet, **payload}).execute()
 
         if not res.data:
             raise HTTPException(
@@ -346,6 +450,7 @@ async def register_biometrics(req: BiometricRegisterRequest):
         return {
             "status": "success",
             "message": "Đã xác thực người thật đa góc và đồng bộ khóa két lên Supabase!",
+            "session_token": issue_vault_session(clean_wallet),
             "telemetry": {
                 "fft_score": round(fft_score, 3),
                 "lbp_score": round(lbp_score, 3),
@@ -355,12 +460,12 @@ async def register_biometrics(req: BiometricRegisterRequest):
     except HTTPException as he:
         raise he
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Biometric registration failed")
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất đăng ký sinh trắc học.")
 
 
 @router.post("/biometrics/identify")
-async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
+async def identify_and_unlock_vault(req: BiometricIdentifyRequest, request: Request):
     """
     Mở két bằng nhận diện khuôn mặt 1:N trên mọi thiết bị:
     - Kiểm tra mã Nonce chống phát lại.
@@ -369,19 +474,27 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
     - Nếu có truyền wallet_address (quét mặt xác thực từ trong két để đổi PIN) -> cấp thêm pin_change_token.
     """
     try:
-        nonce_res = supabase.table("auth_nonces").select("*").eq("nonce", req.nonce).execute()
-        if not nonce_res.data:
+        enforce_ip_rate_limit(request, "biometric-identify", 30, 60)
+        if not req.flash_color or "|" not in req.nonce:
+            raise HTTPException(status_code=401, detail="Challenge liveness không hợp lệ.")
+        _, expected_flash_color = req.nonce.rsplit("|", 1)
+        if not hmac.compare_digest(expected_flash_color.lower(), req.flash_color.strip().lower()):
+            raise HTTPException(status_code=401, detail="Màu flash không khớp challenge server.")
+        consumed_expiry = supabase.rpc("consume_auth_nonce", {"p_nonce": req.nonce}).execute().data
+        if not consumed_expiry:
             raise HTTPException(status_code=401, detail="Mã phiên Nonce không hợp lệ hoặc đã được sử dụng!")
-        supabase.table("auth_nonces").delete().eq("nonce", req.nonce).execute()
 
-        exp = datetime.fromisoformat(nonce_res.data[0]["expires_at"].replace("Z", "+00:00"))
+        exp = datetime.fromisoformat(str(consumed_expiry).replace("Z", "+00:00"))
         if exp < datetime.now(timezone.utc):
             raise HTTPException(status_code=401, detail="Phiên quét mặt đã hết hạn (30s). Vui lòng thử lại!")
 
         frames = [decode_base64_image(b64) for b64 in req.frames_base64 if b64]
-        if not frames:
-            raise HTTPException(status_code=400, detail="Không nhận được dữ liệu hình ảnh từ camera!")
+        if len(frames) < 6 or any(frame is None or min(frame.shape[:2]) < 16 for frame in frames):
+            raise HTTPException(status_code=400, detail="Khung hình camera bị thiếu hoặc không hợp lệ.")
 
+        # Sensitive biometric actions always require an active flash challenge.
+        if not (req.pre_flash_frame and req.post_flash_frame and req.flash_color):
+            raise HTTPException(status_code=400, detail="Thiếu dữ liệu liveness flash.")
         # 1. Kiểm tra Active Flash Liveness 3D
         if req.pre_flash_frame and req.post_flash_frame and req.flash_color:
             flash_ok = verify_active_flash(req.pre_flash_frame, req.post_flash_frame, req.flash_color)
@@ -403,7 +516,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
             "rppg_score": round(rppg_score, 3)
         }
 
-        if fft_score < req.fft_thresh or lbp_score < req.lbp_thresh or rppg_score < req.rppg_thresh:
+        if fft_score < 0.45 or lbp_score < 0.40 or rppg_score < 0.25:
             return {
                 "status": "spoof_detected",
                 "message": "Cảnh báo giả mạo! Phát hiện hình ảnh qua màn hình, giấy in/mặt nạ hoặc thiếu tín hiệu sinh học.",
@@ -444,7 +557,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
         matches.sort(key=lambda x: x[0])
         best_dist, best_user = matches[0]
         telemetry["cosine_distance"] = round(best_dist, 4)
-        telemetry["threshold_used"] = req.cos_thresh
+        telemetry["threshold_used"] = 0.50
 
         # 4. Kiểm tra tài khoản đích có đang bị khóa tạm 15 phút do quét sai nhiều lần không
         locked_until_str = best_user.get("locked_until")
@@ -459,7 +572,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
                 }
 
         # 5. Nếu khuôn mặt không đạt ngưỡng -> ghi nhận số lần thử sai
-        if best_dist > req.cos_thresh:
+        if best_dist > 0.50:
             if best_dist <= 0.68 or req.wallet_address:
                 new_fails = int(best_user.get("failed_attempts") or 0) + 1
                 fail_update = {"failed_attempts": new_fails}
@@ -484,7 +597,7 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
 
         if len(matches) > 1 and not req.wallet_address:
             second_dist = matches[1][0]
-            if second_dist <= req.cos_thresh and (second_dist - best_dist) < req.margin_thresh:
+            if second_dist <= 0.50 and (second_dist - best_dist) < 0.08:
                 return {
                     "status": "ambiguous_match",
                     "message": "Phát hiện nhiều khuôn mặt tương đồng. Vui lòng mở khóa bằng Email OTP + Mã PIN.",
@@ -513,27 +626,26 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
         raw_master_key = SERVER_CIPHER.decrypt(best_user["encrypted_key_face"].encode()).decode()
 
         # Cấp token phiên 5 phút nếu quét mặt để xác thực đổi Mã PIN
-        pin_change_token = None
-        if req.wallet_address:
-            pin_change_token = secrets.token_hex(16)
-            token_exp = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-            supabase.table("auth_nonces").insert({
-                "nonce": f"pin_change:{best_user['wallet_address']}:{pin_change_token}",
-                "expires_at": token_exp
-            }).execute()
+        pin_change_token = secrets.token_urlsafe(32)
+        token_exp = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        supabase.table("auth_nonces").insert({
+            "nonce": f"pin_change:{best_user['wallet_address']}:{pin_change_token}",
+            "expires_at": token_exp
+        }).execute()
 
         return {
             "status": "success",
             "wallet_address": best_user["wallet_address"],
             "master_key": raw_master_key,
             "pin_change_token": pin_change_token,
+            "session_token": issue_vault_session(best_user["wallet_address"]),
             "telemetry": telemetry
         }
     except HTTPException as he:
         raise he
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Biometric identification failed")
+        raise HTTPException(status_code=500, detail="Không thể hoàn tất xác thực sinh trắc học.")
 
 
 # ==========================================
@@ -541,44 +653,59 @@ async def identify_and_unlock_vault(req: BiometricIdentifyRequest):
 # ==========================================
 
 @router.post("/auth/request-otp-by-email")
-async def request_otp_by_email(data: EmailOTPRequest):
-    """Tìm ví theo Email bảo mật trên server (vượt RLS bằng service_role) và gửi OTP 6 số."""
+async def request_otp_by_email(data: EmailOTPRequest, request: Request):
+    """Gửi OTP với phản hồi không tiết lộ email có liên kết két hay không."""
     clean_email = data.email.strip().lower()
+    enforce_ip_rate_limit(request, "login-otp-request", 10, 900)
     if not clean_email or "@" not in clean_email:
-        raise HTTPException(status_code=400, detail="Địa chỉ Email không hợp lệ!")
+        raise HTTPException(status_code=400, detail="Địa chỉ Email không hợp lệ.")
 
     response = (
         supabase.table("passkeys")
-        .select("wallet_address, recovery_email")
-        .ilike("recovery_email", clean_email)
+        .select("wallet_address, recovery_email, otp_request_token")
+        .eq("recovery_email", clean_email)
         .limit(1)
         .execute()
     )
+    otp_challenge_token = secrets.token_urlsafe(32)
+    generic_response = {
+        "status": "accepted",
+        "message": "Nếu email khớp với một két, mã xác minh sẽ được gửi.",
+        "otp_challenge": otp_challenge_token,
+    }
     if not response.data:
-        raise HTTPException(status_code=404, detail="Không tìm thấy Két sắt nào liên kết với Email này!")
+        return generic_response
 
     record = response.data[0]
     wallet_address = record["wallet_address"]
-    user_email = record.get("recovery_email") or clean_email
+    user_email = record["recovery_email"]
     otp_code = f"{secrets.randbelow(1000000):06d}"
-    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    code_hash = otp_digest(wallet_address, otp_code)
+    issue = supabase.rpc("issue_login_otp", {
+        "p_wallet": wallet_address, "p_otp_hash": code_hash,
+        "p_request_token": otp_challenge_token,
+    }).execute().data
+    if issue != "ok":
+        if record.get("otp_request_token"):
+            generic_response["otp_challenge"] = record["otp_request_token"]
+        return generic_response
 
-    supabase.table("passkeys").update({
-        "otp_code": otp_code,
-        "otp_expires_at": expires_at
-    }).eq("wallet_address", wallet_address).execute()
+    otp_challenge = f"otp_login:{otp_challenge_token}:{wallet_address}"
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    supabase.table("auth_nonces").insert({"nonce": otp_challenge, "expires_at": expires_at}).execute()
 
-    send_email_notification(
+    sent = send_email_notification(
         user_email,
         "🔒 Mã xác thực OTP Két sắt Hush",
         f"<p>Mã xác thực OTP của bạn là: <b>{otp_code}</b>. Có hiệu lực trong 5 phút.</p>"
     )
-    return {
-        "status": "ok",
-        "message": "Mã OTP đã được gửi đến email của bạn.",
-        "wallet_address": wallet_address,
-        "recovery_email": user_email,
-    }
+    if not sent:
+        supabase.table("passkeys").update({"otp_code_hash": None, "otp_request_token": None, "otp_expires_at": None}).eq(
+            "wallet_address", wallet_address
+        ).eq("otp_code_hash", code_hash).execute()
+        supabase.table("auth_nonces").delete().eq("nonce", otp_challenge).execute()
+        return generic_response
+    return generic_response
 
 
 @router.post("/request-otp")
@@ -587,20 +714,32 @@ async def request_otp(data: OTPRequest):
     if not response.data or not response.data[0].get("recovery_email"):
         raise HTTPException(status_code=400, detail="Két sắt chưa liên kết email bảo mật!")
 
-    user_email = response.data[0]["recovery_email"]
     otp_code = f"{secrets.randbelow(1000000):06d}"
-    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
-
-    supabase.table("passkeys").update({
-        "otp_code": otp_code,
-        "otp_expires_at": expires_at
-    }).eq("wallet_address", data.wallet_address).execute()
-
-    send_email_notification(
+    code_hash = otp_digest(data.wallet_address, otp_code)
+    result = supabase.rpc("issue_vault_otp", {
+        "p_wallet": data.wallet_address,
+        "p_face_token": data.pin_change_token,
+        "p_otp": code_hash,
+    }).execute().data
+    if result.get("status") != "ok":
+        status = result.get("status")
+        if status == "face_expired":
+            raise HTTPException(status_code=401, detail="Challenge khuôn mặt đã hết hạn. Hãy quét lại.")
+        if status == "vault_missing":
+            raise HTTPException(status_code=404, detail="Không tìm thấy email khôi phục của két.")
+        raise HTTPException(status_code=429, detail="Chờ 60 giây trước khi gửi lại OTP." if status == "cooldown" else "Đã hết lượt gửi OTP trong 15 phút.")
+    user_email = result["email"]
+    sent = send_email_notification(
         user_email,
         "🔒 Mã xác thực OTP Két sắt Hush",
         f"<p>Mã xác thực OTP của bạn là: <b>{otp_code}</b>. Có hiệu lực trong 5 phút.</p>"
     )
+    if not sent:
+        supabase.table("passkeys").update({"pin_otp_code": None, "pin_otp_expires_at": None,
+            "pin_otp_face_token": None, "pin_otp_email": None}).eq(
+            "wallet_address", data.wallet_address
+        ).eq("pin_otp_face_token", data.pin_change_token).eq("pin_otp_code", code_hash).execute()
+        raise HTTPException(status_code=502, detail="Không gửi được email OTP. Kiểm tra SMTP hoặc GAS webhook trong backend/.env.")
     return {
         "status": "ok",
         "message": "Mã OTP đã sẵn sàng.",
@@ -609,94 +748,97 @@ async def request_otp(data: OTPRequest):
 
 
 @router.post("/verify-otp")
-async def verify_otp(data: OTPVerify):
+async def verify_otp(data: OTPVerify, request: Request):
+    enforce_ip_rate_limit(request, "login-otp-verify", 30, 300)
     clean_code = data.otp_code.strip()
-    response = supabase.table("passkeys").select(
-        "otp_code, otp_expires_at, encrypted_key_recovery, encrypted_key_face, trusted_devices"
-    ).eq("wallet_address", data.wallet_address).execute()
+    if not re.fullmatch(r"\d{6}", clean_code):
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
+    challenge_token = data.otp_challenge.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", challenge_token):
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
+    owners = supabase.table("passkeys").select("wallet_address").eq(
+        "otp_request_token", challenge_token
+    ).limit(1).execute().data or []
+    if not owners:
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
+    wallet = owners[0]["wallet_address"]
+    otp_challenge = f"otp_login:{challenge_token}:{wallet}"
+    challenge_rows = supabase.table("auth_nonces").select("expires_at").eq(
+        "nonce", otp_challenge
+    ).limit(1).execute().data or []
+    if not challenge_rows:
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
+    try:
+        challenge_expiry = datetime.fromisoformat(str(challenge_rows[0]["expires_at"]).replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
+    if challenge_expiry <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="Mã OTP không chính xác hoặc đã hết hạn.")
 
-    if not response.data:
-        raise HTTPException(status_code=404, detail="Không tìm thấy Két sắt")
-
-    vault = response.data[0]
-    if not vault.get("otp_code") or vault["otp_code"] != clean_code or not vault.get("otp_expires_at"):
-        raise HTTPException(status_code=400, detail="Mã OTP không chính xác")
-
-    expires_at = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
-    if expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn")
-
-    # Kiểm tra xem OTP này có đi kèm xác thực khuôn mặt trên thiết bị mới hay không
-    trust_key = f"dev_trust:{data.wallet_address}:{clean_code}"
-    trust_res = supabase.table("auth_nonces").select("*").eq("nonce", trust_key).execute()
-    is_face_verified_device = bool(trust_res.data)
-    if is_face_verified_device:
-        supabase.table("auth_nonces").delete().eq("nonce", trust_key).execute()
-
-    trusted_devices = vault.get("trusted_devices") or []
-    if isinstance(trusted_devices, str):
-        trusted_devices = json.loads(trusted_devices)
-
-    update_data = {
-        "otp_code": None,
-        "otp_expires_at": None,
-        "failed_attempts": 0,
-        "locked_until": None,
+    recovery_token = secrets.token_urlsafe(32)
+    recovery_challenge = f"recovery:{wallet}:{recovery_token}"
+    result = supabase.rpc("consume_login_otp", {
+        "p_wallet": wallet,
+        "p_otp_hash": otp_digest(wallet, clean_code),
+        "p_request_token": challenge_token,
+        "p_otp_challenge": otp_challenge,
+        "p_recovery_challenge": recovery_challenge,
+    }).execute().data
+    status_messages = {
+        "request_expired": (400, "Mã OTP không chính xác hoặc đã hết hạn."),
+        "otp_expired": (400, "Mã OTP không chính xác hoặc đã hết hạn."),
+        "otp_wrong": (400, "Mã OTP không chính xác hoặc đã hết hạn."),
+        "challenge_mismatch": (400, "Mã OTP không chính xác hoặc đã hết hạn."),
+        "otp_locked": (429, "Đã vượt quá số lần nhập OTP. Hãy yêu cầu mã mới sau.")
     }
-    if data.new_device_id:
-        update_data["active_device_id"] = data.new_device_id
-        if data.new_device_id not in trusted_devices:
-            trusted_devices.append(data.new_device_id)
-            update_data["trusted_devices"] = trusted_devices
+    if result != "ok":
+        code, message = status_messages.get(result, (400, "Mã OTP không chính xác hoặc đã hết hạn."))
+        raise HTTPException(status_code=code, detail=message)
 
-    supabase.table("passkeys").update(update_data).eq("wallet_address", data.wallet_address).execute()
-
-    # Trường hợp 1: Đã quét mặt khớp trên thiết bị mới -> trả master_key trực tiếp
-    if is_face_verified_device:
-        try:
-            raw_master_key = SERVER_CIPHER.decrypt(vault["encrypted_key_face"].encode()).decode()
-        except Exception:
-            raise HTTPException(
-                status_code=500,
-                detail="Không giải mã được khóa két (kiểm tra lại SERVER_KEK trong .env)."
-            )
-        return {
-            "status": "success",
-            "message": "Xác thực thiết bị mới thành công!",
-            "wallet_address": data.wallet_address,
-            "master_key": raw_master_key,
-            "requires_pin": False,
-        }
-
-    # Trường hợp 2: Mở khóa dự phòng chỉ bằng Email OTP -> yêu cầu giải mã bằng Mã PIN riêng ở client
-    recovery_blob = vault.get("encrypted_key_recovery")
-    if not recovery_blob:
-        raise HTTPException(status_code=500, detail="Ví chưa có khóa khôi phục trên hệ thống")
-
-    # Tương thích ngược với các ví cũ từng mã hóa bằng SERVER_CIPHER (Fernet bắt đầu bằng gAAAAAB)
-    if recovery_blob.startswith("gAAAAAB"):
-        try:
-            raw_master_key = SERVER_CIPHER.decrypt(recovery_blob.encode()).decode()
-        except Exception:
-            raise HTTPException(
-                status_code=500,
-                detail="Không giải mã được khóa khôi phục cũ (kiểm tra lại SERVER_KEK trong .env)."
-            )
-        return {
-            "status": "success",
-            "message": "Xác thực OTP thành công!",
-            "wallet_address": data.wallet_address,
-            "master_key": raw_master_key,
-            "requires_pin": False,
-        }
-
+    vault_rows = supabase.table("passkeys").select("encrypted_key_recovery").eq(
+        "wallet_address", wallet
+    ).limit(1).execute().data or []
+    recovery_blob = vault_rows[0].get("encrypted_key_recovery") if vault_rows else None
+    if not recovery_blob or recovery_blob.startswith("gAAAAAB"):
+        supabase.table("auth_nonces").delete().eq("nonce", recovery_challenge).execute()
+        raise HTTPException(status_code=409, detail="Két cũ cần mở bằng Face ID; OTP không thể cấp quyền cho hồ sơ này.")
     return {
         "status": "success",
-        "message": "Xác thực OTP thành công! Nhập Mã PIN riêng để mở khóa két.",
-        "wallet_address": data.wallet_address,
+        "message": "OTP hợp lệ. Nhập PIN để mở két.",
+        "wallet_address": wallet,
         "encrypted_key_recovery": recovery_blob,
+        "recovery_token": recovery_token,
         "requires_pin": True,
     }
+
+
+@router.post("/auth/complete-recovery")
+async def complete_recovery(req: CompleteRecoveryRequest):
+    wallet = req.wallet_address.strip().lower()
+    if not re.fullmatch(r"[a-f0-9]{64}", wallet):
+        raise HTTPException(status_code=400, detail="Địa chỉ két không hợp lệ.")
+    challenge = f"recovery:{wallet}:{req.recovery_token.strip()}"
+    rows = supabase.table("passkeys").select("encrypted_key_face").eq("wallet_address", wallet).limit(1).execute().data or []
+    if not rows or not rows[0].get("encrypted_key_face"):
+        raise HTTPException(status_code=401, detail="Không thể xác minh PIN khôi phục.")
+    try:
+        master_key = SERVER_CIPHER.decrypt(rows[0]["encrypted_key_face"].encode()).decode()
+    except Exception:
+        raise HTTPException(status_code=500, detail="Không thể xác minh khóa của két.")
+    if hashlib.sha256(master_key.encode()).hexdigest() != wallet:
+        raise HTTPException(status_code=409, detail="Hồ sơ khóa không tương thích.")
+    expected = hmac.new(master_key.encode(), f"{wallet}:{req.recovery_token.strip()}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, req.proof.lower()):
+        supabase.rpc("register_recovery_failure", {
+            "p_wallet": wallet, "p_challenge": challenge
+        }).execute()
+        raise HTTPException(status_code=401, detail="PIN khôi phục không chính xác.")
+    consumed = supabase.rpc("consume_recovery_challenge", {
+        "p_wallet": wallet, "p_challenge": challenge
+    }).execute().data
+    if not consumed:
+        raise HTTPException(status_code=401, detail="Quyền mở két đã hết hạn hoặc đã được sử dụng.")
+    return {"status": "success", "session_token": issue_vault_session(wallet)}
 
 
 @router.post("/auth/change-pin")
@@ -714,50 +856,27 @@ async def change_recovery_pin(req: ChangePinRequest):
 
         if not clean_wallet or not clean_token or not clean_otp or not new_blob:
             raise HTTPException(status_code=400, detail="Thiếu thông tin xác thực đổi Mã PIN!")
+        if len(new_blob) > 4096:
+            raise HTTPException(status_code=400, detail="Bản bọc khóa vượt giới hạn cho phép.")
 
-        # 1. Xác minh & tiêu hủy token phiên quét khuôn mặt trong auth_nonces
-        nonce_key = f"pin_change:{clean_wallet}:{clean_token}"
-        token_res = supabase.table("auth_nonces").select("*").eq("nonce", nonce_key).execute()
-        if not token_res.data:
-            raise HTTPException(
-                status_code=401,
-                detail="Phiên xác thực khuôn mặt không hợp lệ hoặc đã dùng. Vui lòng quét mặt lại!"
-            )
-        supabase.table("auth_nonces").delete().eq("nonce", nonce_key).execute()
-
-        token_exp = datetime.fromisoformat(token_res.data[0]["expires_at"].replace("Z", "+00:00"))
-        if token_exp < datetime.now(timezone.utc):
-            raise HTTPException(
-                status_code=401,
-                detail="Phiên xác thực khuôn mặt đã hết hạn (5 phút). Vui lòng quét lại!"
-            )
-
-        # 2. Xác minh mã OTP gửi qua Email bảo mật
-        vault_res = supabase.table("passkeys").select(
-            "otp_code, otp_expires_at"
-        ).eq("wallet_address", clean_wallet).execute()
-
-        if not vault_res.data:
-            raise HTTPException(status_code=404, detail="Không tìm thấy Két sắt!")
-
-        vault = vault_res.data[0]
-        if not vault.get("otp_code") or vault["otp_code"] != clean_otp or not vault.get("otp_expires_at"):
-            raise HTTPException(status_code=400, detail="Mã OTP không chính xác!")
-
-        otp_exp = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
-        if otp_exp < datetime.now(timezone.utc):
-            supabase.table("passkeys").update({
-                "otp_code": None,
-                "otp_expires_at": None
-            }).eq("wallet_address", clean_wallet).execute()
-            raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn!")
-
-        # 3. Ghi đè bản bọc khóa khôi phục mới (đã mã hóa bằng PIN mới tại client) & xóa OTP
-        supabase.table("passkeys").update({
-            "encrypted_key_recovery": new_blob,
-            "otp_code": None,
-            "otp_expires_at": None
-        }).eq("wallet_address", clean_wallet).execute()
+        result = supabase.rpc("consume_pin_change", {
+            "p_wallet": clean_wallet,
+            "p_face_token": clean_token,
+            "p_otp": otp_digest(clean_wallet, clean_otp),
+            "p_new_recovery": new_blob,
+        }).execute().data
+        messages = {
+            "face_expired": (401, "Phiên xác thực khuôn mặt không hợp lệ hoặc đã hết hạn."),
+            "challenge_mismatch": (401, "OTP không thuộc challenge khuôn mặt này. Hãy xác thực lại."),
+            "email_changed": (409, "Email khôi phục đã thay đổi trong lúc đặt lại. Hãy xác thực và gửi OTP lại."),
+            "vault_missing": (404, "Không tìm thấy két sắt."),
+            "otp_locked": (429, "Đã vượt quá số lần nhập OTP cho phép."),
+            "otp_expired": (410, "Mã OTP đã hết hạn."),
+            "otp_wrong": (400, "Mã OTP không chính xác."),
+        }
+        if result != "ok":
+            code, message = messages.get(result, (500, "Không thể cập nhật PIN."))
+            raise HTTPException(status_code=code, detail=message)
 
         return {
             "status": "success",
@@ -766,12 +885,28 @@ async def change_recovery_pin(req: ChangePinRequest):
     except HTTPException as he:
         raise he
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Recovery PIN update failed")
+        raise HTTPException(status_code=500, detail="Không thể cập nhật bản bọc PIN khôi phục.")
+
+
+@router.get("/vault/recovery-envelope")
+async def get_recovery_envelope(wallet_address: str, authorization: str | None = Header(default=None)):
+    require_vault_session(wallet_address, authorization)
+    try:
+        response = supabase.table("passkeys").select(
+            "recovery_email, encrypted_key_recovery"
+        ).eq("wallet_address", wallet_address).limit(1).execute()
+        if not response.data:
+            raise HTTPException(status_code=404, detail="Không tìm thấy két.")
+        return response.data[0]
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Không thể đọc thiết lập khôi phục.")
 
 
 @router.post("/change-recovery-email")
-async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
+async def change_recovery_email(payload: ChangeRecoveryEmailRequest, authorization: str | None = Header(default=None)):
     """
     Cập nhật Email khôi phục (vượt RLS an toàn phía Server bằng service_role):
     - Nếu két đã có Email cũ -> bắt buộc xác thực mã OTP gửi về Email cũ trước khi ghi đè.
@@ -784,13 +919,14 @@ async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
 
         if not clean_wallet:
             raise HTTPException(status_code=400, detail="Thiếu địa chỉ ví của két sắt.")
+        require_vault_session(clean_wallet, authorization)
         if "@" not in clean_new_email:
             raise HTTPException(status_code=400, detail="Địa chỉ Email mới không hợp lệ.")
 
         # 1. Lấy thông tin email, OTP & thiết bị hiện tại của két trên bảng passkeys
         existing_res = (
             supabase.table("passkeys")
-            .select("recovery_email, otp_code, otp_expires_at, trusted_devices")
+            .select("recovery_email, trusted_devices")
             .eq("wallet_address", clean_wallet)
             .execute()
         )
@@ -803,22 +939,17 @@ async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
             if not clean_otp:
                 raise HTTPException(status_code=400, detail="Thiếu mã OTP xác thực email cũ.")
 
-            if not vault.get("otp_code") or vault["otp_code"] != clean_otp or not vault.get("otp_expires_at"):
-                raise HTTPException(status_code=400, detail="Mã OTP xác thực email cũ không chính xác!")
-
-            otp_exp = datetime.fromisoformat(vault["otp_expires_at"].replace("Z", "+00:00"))
-            if otp_exp < datetime.now(timezone.utc):
-                supabase.table("passkeys").update({
-                    "otp_code": None,
-                    "otp_expires_at": None
-                }).eq("wallet_address", clean_wallet).execute()
-                raise HTTPException(status_code=400, detail="Mã OTP đã hết hạn. Vui lòng gửi lại mã mới!")
+            otp_result = supabase.rpc("consume_email_change_otp", {
+                "p_wallet": clean_wallet, "p_otp_hash": otp_digest(clean_wallet, clean_otp)
+            }).execute().data
+            if otp_result != "ok":
+                raise HTTPException(status_code=400, detail="Mã OTP xác thực email cũ không chính xác hoặc đã hết hạn.")
 
         # 3. Kiểm tra Email mới có bị trùng với két sắt khác không (không phân biệt hoa/thường)
         dup_res = (
             supabase.table("passkeys")
             .select("wallet_address")
-            .ilike("recovery_email", clean_new_email)
+            .eq("recovery_email", clean_new_email)
             .neq("wallet_address", clean_wallet)
             .execute()
         )
@@ -830,6 +961,8 @@ async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
             "recovery_email": clean_new_email,
             "encrypted_key_recovery": payload.new_encrypted_key_recovery.strip(),
             "otp_code": None,
+            "otp_code_hash": None,
+            "otp_request_token": None,
             "otp_expires_at": None,
         }
         if payload.device_id:
@@ -850,8 +983,31 @@ async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
     except HTTPException as he:
         raise he
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Recovery email update failed")
+        raise HTTPException(status_code=500, detail="Không thể cập nhật email khôi phục.")
+
+
+@router.post("/auth/request-email-change-otp")
+async def request_email_change_otp(wallet_address: str, request: Request, authorization: str | None = Header(default=None)):
+    enforce_ip_rate_limit(request, "email-change-otp", 5, 900)
+    wallet = wallet_address.strip()
+    require_vault_session(wallet, authorization)
+    rows = supabase.table("passkeys").select("recovery_email").eq("wallet_address", wallet).limit(1).execute().data or []
+    if not rows or not rows[0].get("recovery_email"):
+        raise HTTPException(status_code=404, detail="Két chưa có email khôi phục.")
+    code = f"{secrets.randbelow(1000000):06d}"
+    digest = otp_digest(wallet, code)
+    result = supabase.rpc("issue_email_change_otp", {"p_wallet": wallet, "p_otp_hash": digest}).execute().data
+    if result != "ok":
+        raise HTTPException(status_code=429, detail="Chờ 60 giây hoặc thử lại sau khi hết giới hạn gửi OTP.")
+    email = rows[0]["recovery_email"]
+    sent = send_email_notification(email, "🔒 Xác nhận đổi email Hush", f"<p>Mã OTP xác nhận đổi email của bạn là: <b>{code}</b>. Có hiệu lực trong 5 phút.</p>")
+    if not sent:
+        supabase.table("passkeys").update({"otp_code_hash": None, "otp_expires_at": None}).eq(
+            "wallet_address", wallet
+        ).eq("otp_code_hash", digest).execute()
+        raise HTTPException(status_code=502, detail="Không gửi được email OTP. Kiểm tra cấu hình mail backend.")
+    return {"status": "ok", "recovery_email": email}
 
 
 # ==========================================
@@ -859,7 +1015,8 @@ async def change_recovery_email(payload: ChangeRecoveryEmailRequest):
 # ==========================================
 
 @router.get("/upload/presigned-url")
-async def create_presigned_upload_url(wallet_address: str):
+async def create_presigned_upload_url(wallet_address: str, authorization: str | None = Header(default=None)):
+    require_vault_session(wallet_address, authorization)
     """Cấp Presigned Upload URL đầy đủ để Frontend đẩy thẳng Encrypted Blob lên Supabase Storage."""
     try:
         filename = f"{wallet_address}/{uuid.uuid4()}.enc"
@@ -880,11 +1037,15 @@ async def create_presigned_upload_url(wallet_address: str):
             "token": signed_res.get("token")
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to create signed upload URL")
+        raise HTTPException(status_code=500, detail="Không thể chuẩn bị tải tệp lên.") from e
 
 
 @router.post("/upload/metadata")
-async def save_upload_metadata(req: UploadMetadataRequest):
+async def save_upload_metadata(req: UploadMetadataRequest, authorization: str | None = Header(default=None)):
+    require_vault_session(req.wallet_address, authorization)
+    if not req.filename.startswith(req.wallet_address + "/"):
+        raise HTTPException(status_code=403, detail="Tệp không thuộc két này.")
     """Lưu thông số giải mã AES-256-GCM (IV, AuthTag, SHA-256) vào bảng photos trên Supabase."""
     try:
         supabase.table("photos").insert({
@@ -898,40 +1059,47 @@ async def save_upload_metadata(req: UploadMetadataRequest):
         }).execute()
         return {"status": "success", "filename": req.filename}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to save upload metadata")
+        raise HTTPException(status_code=500, detail="Không thể lưu thông tin tệp.") from e
 
 
 @router.get("/download/{filename:path}")
-async def download_encrypted_file(filename: str):
+async def download_encrypted_file(filename: str, authorization: str | None = Header(default=None)):
+    wallet = filename.split("/", 1)[0]
+    require_vault_session(wallet, authorization)
     """Tải Encrypted Blob trực tiếp từ bucket vault_images của Supabase Storage."""
     try:
         file_bytes = supabase.storage.from_("vault_images").download(filename)
         return Response(content=file_bytes, media_type="application/octet-stream")
     except Exception as e:
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy tệp trên Supabase: {str(e)}")
+        logger.exception("Failed to download encrypted vault object")
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp trong két.") from e
 
 
 @router.get("/photos")
-async def get_all_photos(wallet_address: str):
+async def get_all_photos(wallet_address: str, authorization: str | None = Header(default=None)):
+    require_vault_session(wallet_address, authorization)
     try:
         response = supabase.table("photos").select(
             "filename, is_private, thumbnail, iv, auth_tag, sha256_hash"
         ).eq("wallet_address", wallet_address).execute()
         return {"photos": response.data}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to list vault photos")
+        raise HTTPException(status_code=500, detail="Không thể tải danh sách tệp.") from e
 
 
 @router.delete("/delete/{filename:path}")
-async def delete_photo(filename: str, delete_pass: str = Query(...)):
+async def delete_photo(filename: str, authorization: str | None = Header(default=None)):
+    wallet = filename.split("/", 1)[0]
+    require_vault_session(wallet, authorization)
     try:
-        if delete_pass != os.getenv("DELETE_PASS", "22082005"):
-            raise HTTPException(status_code=403, detail="Sai mật khẩu")
 
         supabase.storage.from_("vault_images").remove([filename])
-        supabase.table("photos").delete().eq("filename", filename).execute()
+        supabase.table("photos").delete().eq("filename", filename).eq("wallet_address", wallet).execute()
         return {"status": "success", "message": "Đã tiêu hủy"}
     except HTTPException as he:
         raise he
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to delete vault photo")
+        raise HTTPException(status_code=500, detail="Không thể xóa tệp.") from e
